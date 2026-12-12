@@ -1,0 +1,26 @@
+Source: libudev
+Section: community/libs
+Priority: optional
+Maintainer: Maxwell <maxwell@blueberrypieos.com>
+Build-Depends: pietoolchain-host (>= 0.3.3), pietoolchain-sdk (>= 0.3.1),
+ blueberry-pie-os-kernel-dev (>= 12377.121.6+pie16)
+Standards-Version: 4.7.4
+Homepage: https://github.com/blueberrypieos/libudev
+Vcs-Git: https://github.com/blueberrypieos/libudev.git
+Vcs-Browser: https://github.com/blueberrypieos/libudev
+Rules-Requires-Root: no
+
+Package: libudev
+Architecture: darwin-arm64
+Depends: libsystem (>= 1356-3)
+Description: device enumeration library, without a udev daemon
+ The part of the libudev interface that libinput and Weston use: input
+ device enumeration and hotplug monitoring through /dev.
+
+Package: libudev-dev
+Section: community/libdevel
+Architecture: darwin-arm64
+Depends: libudev (= ${binary:Version})
+Description: device enumeration library: development files
+ The header, the link-time library link and the pkg-config file for
+ building against libudev.
