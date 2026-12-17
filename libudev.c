@@ -7,6 +7,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -28,9 +29,10 @@
 #define INSTANCE_MASK 0xffff
 #define NODE_DEVNUM(rdev) makedev(major(rdev), minor(rdev) & ~INSTANCE_MASK)
 
-struct node_id {
+struct monitor_probe {
 	dev_t devnum;
 	ino_t ino;
+	bool replaced, missing;
 };
 
 struct udev_list_entry {
@@ -72,6 +74,7 @@ struct udev_monitor {
 	int fds[2];
 	struct udev_list_entry *subsystems;
 	struct udev_list_entry *nodes;
+	struct udev_list_entry *warned;
 	pthread_t thread;
 	pthread_mutex_t lock;
 	pthread_cond_t wake;
@@ -215,6 +218,36 @@ udev_unref(struct udev *udev)
 #define TEST(bits, b) (((bits)[(b) / (8 * sizeof(unsigned long))] >> \
 	((b) % (8 * sizeof(unsigned long)))) & 1)
 
+static ssize_t
+input_sysctl(const char *num, const char *leaf, void *out, size_t capacity)
+{
+	char key[64];
+	size_t size = 0;
+	void *buf = out;
+	int n, rc = 0;
+
+	n = snprintf(key, sizeof(key), "kern.evdev.input.%s.%s", num, leaf);
+	if (n < 0 || (size_t)n >= sizeof(key))
+		return -ENAMETOOLONG;
+	if (sysctlbyname(key, NULL, &size, NULL, 0) < 0)
+		return -errno;
+	if (size > capacity && !(buf = malloc(size)))
+		return -ENOMEM;
+	if (sysctlbyname(key, buf, &size, NULL, 0) < 0)
+		rc = -errno;
+	else if (buf != out)
+		memcpy(out, buf, size < capacity ? size : capacity);
+	if (buf != out)
+		free(buf);
+	return rc < 0 ? rc : (ssize_t)size;
+}
+
+static bool
+node_gone(int error)
+{
+	return error == ENOENT || error == ENXIO || error == ENODEV;
+}
+
 static int
 input_properties(struct udev_device *dev, int fd)
 {
@@ -227,24 +260,49 @@ input_properties(struct udev_device *dev, int fd)
 	bool any = false, keyboard, has_keys = false;
 	bool rel_xy, abs_xy, mt, direct, pointer;
 	bool mouse_button, touch, finger, pen, stylus, joystick_button = false;
-	struct input_id id;
-	char name[256];
+	struct input_id id = { 0 };
+	char name[256] = { 0 };
+	bool have_id;
 	int i;
 
-	if (ioctl(fd, EVIOCGBIT(0, sizeof(ev)), ev) < 0 ||
-	    (TEST(ev, EV_KEY) && ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key)), key) < 0) ||
-	    (TEST(ev, EV_REL) && ioctl(fd, EVIOCGBIT(EV_REL, sizeof(rel)), rel) < 0) ||
-	    (TEST(ev, EV_ABS) && ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs)), abs) < 0) ||
-	    ioctl(fd, EVIOCGPROP(sizeof(prop)), prop) < 0)
-		return errno ? -errno : -EIO;
-	memset(name, 0, sizeof(name));
-	if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0 && name[0]) {
+	if (fd < 0) {
+		const char *num = dev->sysnum;
+		ssize_t rc;
+
+		if ((rc = input_sysctl(num, "type_bits", ev, sizeof(ev))) < 0 ||
+		    (TEST(ev, EV_KEY) && (rc = input_sysctl(num, "key_bits", key, sizeof(key))) < 0) ||
+		    (TEST(ev, EV_REL) && (rc = input_sysctl(num, "rel_bits", rel, sizeof(rel))) < 0) ||
+		    (TEST(ev, EV_ABS) && (rc = input_sysctl(num, "abs_bits", abs, sizeof(abs))) < 0) ||
+		    (rc = input_sysctl(num, "props", prop, sizeof(prop))) < 0 ||
+		    (rc = input_sysctl(num, "name", name, sizeof(name) - 1)) < 0 ||
+		    (rc = input_sysctl(num, "id", &id, sizeof(id))) < 0)
+			return rc;
+		if ((size_t)rc != sizeof(id))
+			return -EIO;
+		have_id = true;
+	} else {
+		if (ioctl(fd, EVIOCGBIT(0, sizeof(ev)), ev) < 0 ||
+		    (TEST(ev, EV_KEY) && ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key)), key) < 0) ||
+		    (TEST(ev, EV_REL) && ioctl(fd, EVIOCGBIT(EV_REL, sizeof(rel)), rel) < 0) ||
+		    (TEST(ev, EV_ABS) && ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs)), abs) < 0) ||
+		    ioctl(fd, EVIOCGPROP(sizeof(prop)), prop) < 0)
+			return errno ? -errno : -EIO;
+		if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) < 0) {
+			if (errno == EINTR || node_gone(errno))
+				return -errno;
+			name[0] = '\0';
+		}
+		have_id = ioctl(fd, EVIOCGID, &id) >= 0;
+		if (!have_id && (errno == EINTR || node_gone(errno)))
+			return -errno;
+	}
+	if (name[0]) {
 		char quoted[sizeof(name) + 2];
 		snprintf(quoted, sizeof(quoted), "\"%s\"", name);
 		if (list_add(p, "NAME", quoted) < 0)
 			return -ENOMEM;
 	}
-	if (ioctl(fd, EVIOCGID, &id) >= 0) {
+	if (have_id) {
 		char product[32];
 		snprintf(product, sizeof(product), "%x/%x/%x/%x", id.bustype, id.vendor, id.product,
 		    id.version);
@@ -262,6 +320,9 @@ input_properties(struct udev_device *dev, int fd)
 	finger = TEST(key, BTN_TOOL_FINGER) && !TEST(key, BTN_TOOL_PEN);
 	pen = TEST(key, BTN_TOOL_PEN);
 	stylus = TEST(key, BTN_STYLUS);
+	keyboard = TEST(ev, EV_KEY);
+	for (i = KEY_ESC; keyboard && i <= KEY_D; i++)
+		keyboard = TEST(key, i);
 	for (i = BTN_JOYSTICK; i < BTN_DIGI; i++)
 		if (TEST(key, i))
 			joystick_button = true;
@@ -270,8 +331,6 @@ input_properties(struct udev_device *dev, int fd)
 			joystick_button = true;
 
 #define SET(n) do { if (list_add(p, (n), "1") < 0) return -ENOMEM; any = true; } while (0)
-	if (TEST(prop, INPUT_PROP_POINTING_STICK))
-		SET("ID_INPUT_POINTINGSTICK");
 	if (TEST(prop, INPUT_PROP_ACCELEROMETER)) {
 		SET("ID_INPUT_ACCELEROMETER");
 	} else if (abs_xy || mt) {
@@ -285,11 +344,13 @@ input_properties(struct udev_device *dev, int fd)
 			SET("ID_INPUT_TOUCHPAD");
 		else if (touch || direct)
 			SET("ID_INPUT_TOUCHSCREEN");
-		else if (joystick_button)
-			SET("ID_INPUT_JOYSTICK");
-	} else if (joystick_button) {
-		SET("ID_INPUT_JOYSTICK");
 	}
+	if (!any && joystick_button && !keyboard) {
+		SET("ID_INPUT_JOYSTICK");
+		goto done;
+	}
+	if (TEST(prop, INPUT_PROP_POINTING_STICK))
+		SET("ID_INPUT_POINTINGSTICK");
 	if (rel_xy && mouse_button)
 		SET("ID_INPUT_MOUSE");
 
@@ -303,10 +364,6 @@ input_properties(struct udev_device *dev, int fd)
 		for (i = KEY_ALS_TOGGLE; i < BTN_TRIGGER_HAPPY && !has_keys; i++)
 			if (TEST(key, i))
 				has_keys = true;
-		keyboard = true;
-		for (i = KEY_ESC; i <= KEY_D; i++)
-			if (!TEST(key, i))
-				keyboard = false;
 		if (has_keys)
 			SET("ID_INPUT_KEY");
 		if (keyboard)
@@ -315,6 +372,7 @@ input_properties(struct udev_device *dev, int fd)
 	if (TEST(ev, EV_SW))
 		SET("ID_INPUT_SWITCH");
 #undef SET
+done:
 	if (any && list_add(p, "ID_INPUT", "1") < 0)
 		return -ENOMEM;
 	return 0;
@@ -354,27 +412,72 @@ set_sysnum(struct udev_device *dev, const char *sysname)
 	return (dev->sysnum = strdup(d)) ? 0 : -1;
 }
 
-static bool
-error_may_pass(int error)
+static int
+stat_node(const char *path, struct stat *st)
 {
-	switch (error) {
-	case EAGAIN:
-	case ENOENT:
-	case ENXIO:
-	case ENODEV:
-	case EINTR:
-	case EMFILE:
-	case ENFILE:
-	case ENOMEM:
-		return true;
-	default:
-		return false;
+	int rc;
+
+	do
+		rc = stat(path, st);
+	while (rc < 0 && errno == EINTR);
+	return rc;
+}
+
+static int
+input_device_properties(struct udev_device *dev, const struct stat *before,
+    struct monitor_probe *expect)
+{
+	int mib[CTL_MAXNAME], fd, rc;
+	size_t len = CTL_MAXNAME;
+	struct stat st;
+
+	if (sysctlnametomib("kern.evdev.input", mib, &len) == 0) {
+		if (!dev->sysnum || strcmp(dev->sysname + strlen("event"), dev->sysnum) != 0)
+			return -ENODEV;
+		if (before->st_nlink == 0)
+			return -EAGAIN;
+		rc = input_properties(dev, -1);
+		if (rc < 0 && (!expect || rc != -ENOENT))
+			return rc;
+		if (stat_node(dev->devnode, &st) < 0)
+			return -errno;
+		if (NODE_DEVNUM(st.st_rdev) != dev->devnum || st.st_ino != before->st_ino) {
+			if (expect)
+				expect->replaced = true;
+			return -EAGAIN;
+		}
+		if (!S_ISCHR(st.st_mode) || st.st_nlink == 0)
+			return -EAGAIN;
+		if (expect)
+			expect->missing = rc == -ENOENT;
+		return rc;
 	}
+	if (errno != ENOENT)
+		return -errno;
+
+	fd = open(dev->devnode, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) {
+		rc = -errno;
+	} else {
+		if (expect && fstat(fd, &st) < 0)
+			rc = -errno;
+		else if (expect && (NODE_DEVNUM(st.st_rdev) != expect->devnum ||
+		    st.st_ino != expect->ino || st.st_nlink == 0))
+			rc = -EAGAIN;
+		else
+			rc = input_properties(dev, fd);
+		close(fd);
+	}
+	if (rc == -ENOMEM || rc == -EINTR || node_gone(-rc))
+		return rc;
+	if (expect && (rc == -EAGAIN || rc == -EMFILE || rc == -ENFILE))
+		return rc;
+	return 0;
 }
 
 static struct udev_device *
 device_new(struct udev *udev, const struct subsystem *s, const char *sysname,
-    const struct node_id *expect)
+    struct monitor_probe *expect)
 {
 	struct udev_device *dev;
 	char path[PATH_MAX], num[32];
@@ -386,13 +489,14 @@ device_new(struct udev *udev, const struct subsystem *s, const char *sysname,
 		return NULL;
 	}
 	snprintf(path, sizeof(path), "%s/%s", s->dir, sysname);
-	if (stat(path, &st) < 0)
+	if (stat_node(path, &st) < 0)
 		return NULL;
 	if (!S_ISCHR(st.st_mode)) {
 		errno = ENODEV;
 		return NULL;
 	}
 	if (expect && (NODE_DEVNUM(st.st_rdev) != expect->devnum || st.st_ino != expect->ino)) {
+		expect->replaced = true;
 		errno = EAGAIN;
 		return NULL;
 	}
@@ -424,26 +528,10 @@ device_new(struct udev *udev, const struct subsystem *s, const char *sysname,
 	    (s->devtype && list_add(&dev->properties, "DEVTYPE", s->devtype) < 0))
 		goto fail;
 	if (strcmp(s->name, "input") == 0) {
-		int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-		struct stat fst;
-
-		if (fd < 0) {
-			rc = -errno;
-		} else {
-			if (!expect)
-				rc = input_properties(dev, fd);
-			else if (fstat(fd, &fst) < 0)
-				rc = -errno;
-			else if (NODE_DEVNUM(fst.st_rdev) != expect->devnum || fst.st_ino != expect->ino ||
-			    fst.st_nlink == 0)
-				rc = -EAGAIN;
-			else
-				rc = input_properties(dev, fd);
-			close(fd);
-		}
-		if (rc == -ENOMEM)
-			goto fail;
-		if (rc < 0 && expect && error_may_pass(-rc)) {
+		do
+			rc = input_device_properties(dev, &st, expect);
+		while (rc == -EINTR);
+		if (rc < 0) {
 			udev_device_unref(dev);
 			errno = -rc;
 			return NULL;
@@ -545,7 +633,7 @@ udev_device_new_from_devnum(struct udev *udev, char type, dev_t devnum)
 			if (!sysname_matches(s, de->d_name))
 				continue;
 			snprintf(path, sizeof(path), "%s/%s", s->dir, de->d_name);
-			if (stat(path, &st) < 0 || !S_ISCHR(st.st_mode))
+			if (stat_node(path, &st) < 0 || !S_ISCHR(st.st_mode))
 				continue;
 			same = major(st.st_rdev) == major(devnum) &&
 			    (minor(st.st_rdev) & ~INSTANCE_MASK) ==
@@ -736,7 +824,7 @@ scan_nodes(struct udev_list_entry *filter, struct udev_list_entry **out)
 			if (!sysname_matches(s, de->d_name))
 				continue;
 			snprintf(path, sizeof(path), "%s/%s", s->dir, de->d_name);
-			if (stat(path, &st) < 0) {
+			if (stat_node(path, &st) < 0) {
 				if (errno == ENOENT)
 					continue;
 				rc = -errno;
@@ -840,11 +928,32 @@ monitor_queue(struct udev_monitor *mon, struct udev_device *dev, const char *act
 	return 0;
 }
 
+static struct udev_device *
+monitor_device(struct udev_monitor *mon, struct udev_list_entry *e, struct monitor_probe *probe)
+{
+	char *slash = strchr(e->name, '/'), *colon;
+	struct udev_device *dev;
+
+	probe->devnum = (dev_t)strtoul(e->value, &colon, 10);
+	probe->ino = (ino_t)strtoull(colon + 1, NULL, 10);
+	*slash = '\0';
+	dev = device_new(mon->udev, find_subsystem(e->name), slash + 1, probe);
+	*slash = '/';
+	return dev;
+}
+
 static void
 monitor_changes(struct udev_monitor *mon, struct udev_list_entry **old, struct udev_list_entry *now)
 {
 	struct udev_list_entry *e, *next;
 
+	for (e = mon->warned; e; e = next) {
+		const char *v = list_get(now, e->name);
+
+		next = e->next;
+		if (!v || strcmp(v, e->value) != 0)
+			list_remove(&mon->warned, e->name);
+	}
 	for (e = *old; e; e = next) {
 		const char *v = list_get(now, e->name);
 		char *slash = strchr(e->name, '/');
@@ -861,19 +970,25 @@ monitor_changes(struct udev_monitor *mon, struct udev_list_entry **old, struct u
 			list_remove(old, e->name);
 	}
 	for (e = now; e; e = e->next) {
-		char *slash = strchr(e->name, '/'), *colon;
-		struct node_id id;
-		int rc;
+		struct monitor_probe probe = { 0 };
+		struct udev_device *dev;
 
-		if (list_has(*old, e->name) || list_add(old, e->name, e->value) < 0)
+		if (list_has(*old, e->name))
 			continue;
-		id.devnum = (dev_t)strtoul(e->value, &colon, 10);
-		id.ino = (ino_t)strtoull(colon + 1, NULL, 10);
-		*slash = '\0';
-		rc = monitor_queue(mon, device_new(mon->udev, find_subsystem(e->name),
-		    slash + 1, &id), "add");
-		*slash = '/';
-		if (rc < 0)
+		dev = monitor_device(mon, e, &probe);
+		if (!dev) {
+			if (probe.missing && !list_has(mon->warned, e->name) &&
+			    list_add(&mon->warned, e->name, e->value) == 0)
+				fprintf(stderr, "libudev: /dev/%s: waiting for kern.evdev.input.%s properties\n",
+				    e->name, e->name + strlen("input/event"));
+			continue;
+		}
+		list_remove(&mon->warned, e->name);
+		if (list_add(old, e->name, e->value) < 0) {
+			udev_device_unref(dev);
+			continue;
+		}
+		if (monitor_queue(mon, dev, "add") < 0)
 			list_remove(old, e->name);
 	}
 }
@@ -965,6 +1080,7 @@ udev_monitor_unref(struct udev_monitor *mon)
 		close(mon->fds[0]);
 		close(mon->fds[1]);
 		list_free(mon->subsystems);
+		list_free(mon->warned);
 		udev_unref(mon->udev);
 		free(mon);
 	}
@@ -974,6 +1090,7 @@ udev_monitor_unref(struct udev_monitor *mon)
 UDEV_EXPORT int
 udev_monitor_enable_receiving(struct udev_monitor *mon)
 {
+	struct udev_list_entry *e, *next;
 	int rc;
 
 	if (!mon)
@@ -982,6 +1099,16 @@ udev_monitor_enable_receiving(struct udev_monitor *mon)
 		return 0;
 	if ((rc = scan_nodes(mon->subsystems, &mon->nodes)) < 0)
 		return rc;
+	for (e = mon->nodes; e; e = next) {
+		struct monitor_probe probe = { 0 };
+		struct udev_device *dev = monitor_device(mon, e, &probe);
+
+		next = e->next;
+		if (dev)
+			udev_device_unref(dev);
+		else if (!probe.replaced)
+			list_remove(&mon->nodes, e->name);
+	}
 	if ((rc = pthread_create(&mon->thread, NULL, monitor_thread, mon)) != 0) {
 		list_free(mon->nodes);
 		mon->nodes = NULL;

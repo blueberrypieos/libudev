@@ -1,3 +1,15 @@
+libudev (2) blueberry-pie-os; urgency=medium
+
+  * Let ordinary users identify input devices through kernel properties.
+  * Discover input devices when their properties become available.
+    Report devices that vanish during lookup on older kernels.
+  * Reserve gamepads for Weston. Keep keyboards with extra joystick buttons
+    classified as keyboards.
+  * Report removal before adding a replacement input device at startup.
+    Log missing kernel properties once per device.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Tue, 15 Dec 2026 00:00:00 +0000
+
 libudev (1) blueberry-pie-os; urgency=medium
 
   * libudev 1
